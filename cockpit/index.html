@@ -9,7 +9,7 @@
 </head>
 <body>
   <main class="card" id="card">
-    <h1 class="visually-hidden">Current date, time and weather</h1>
+    <h1 class="visually-hidden">Current date, time, weather and EUR to BRL rate</h1>
 
     <div class="clock-wrap">
       <time class="clock" id="clock">
@@ -33,6 +33,18 @@
       </div>
       <ol class="days" id="days" aria-label="Next days" hidden></ol>
       <p class="note" id="weather-note" role="status" aria-live="polite">Loading weather…</p>
+    </section>
+
+    <section class="rate" id="rate" aria-label="Euro to Brazilian real exchange rate" aria-busy="true" hidden>
+      <p class="rate-line" id="rate-line" hidden>
+        <span class="rate-base">€1 =</span>
+        <span class="rate-value" id="rate-value"></span>
+        <span class="rate-meta" id="rate-meta">
+          <span class="rate-change" id="rate-change"></span>
+          <span class="rate-ref" id="rate-ref"></span>
+        </span>
+      </p>
+      <p class="note" id="rate-note" role="status" aria-live="polite">Loading rate…</p>
     </section>
   </main>
 

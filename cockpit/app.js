@@ -18,7 +18,15 @@
     forecastApi: 'https://api.open-meteo.com/v1/forecast',
     geocodingApi: 'https://geocoding-api.open-meteo.com/v1/search',
     ipLocationApi: 'https://get.geojs.io/v1/ip/geo.json',
+
+    showRate: true, // EUR → BRL reference rate — overridable with ?rate=true|false
+    rateDecimals: 4,
+    rateRefreshMinutes: 30,
+    rateLookbackDays: 14, // long enough to always span two trading days
+    rateApi: 'https://api.frankfurter.dev/v1',
   };
+
+  const DAY_MS = 86400000;
 
   // WMO weather interpretation codes, as returned by Open-Meteo.
   const CONDITIONS = [
@@ -85,12 +93,14 @@
     showWeather: boolParam('weather', CONFIG.showWeather),
     place: (params.get('place') || CONFIG.place).trim(),
     fahrenheit: (params.get('units') || CONFIG.units).toLowerCase() === 'f',
+    showRate: boolParam('rate', CONFIG.showRate),
   };
 
   /* ---------- API ---------- */
 
-  async function getJson(url, query = {}) {
+  async function getJson(url, query = {}, init = {}) {
     const res = await fetch(`${url}?${new URLSearchParams(query)}`.replace(/\?$/, ''), {
+      ...init,
       signal: AbortSignal.timeout(CONFIG.requestTimeoutMs),
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -152,7 +162,30 @@
     };
   }
 
+  // The latest EUR → BRL reference rate and the trading day before it. Only trading days
+  // are returned, so one short range gives both in a single request.
+  async function fetchRate() {
+    const start = new Date(Date.now() - CONFIG.rateLookbackDays * DAY_MS).toISOString().slice(0, 10);
+    const data = await getJson(
+      `${CONFIG.rateApi}/${start}..`,
+      { base: 'EUR', symbols: 'BRL' },
+      // The API sends max-age=86400, which would pin a stale rate in a long-lived embed.
+      { cache: 'no-store' },
+    );
+    if (!data?.rates || typeof data.rates !== 'object') throw new Error('Unexpected response');
+
+    const points = Object.entries(data.rates)
+      .filter(([date, rates]) => isDate(date) && isNumber(rates?.BRL) && rates.BRL > 0)
+      .map(([date, rates]) => ({ date, value: rates.BRL }))
+      .sort((a, b) => a.date.localeCompare(b.date));
+    if (!points.length) throw new Error('Unexpected response');
+
+    return { current: points.at(-1), previous: points.at(-2) ?? null };
+  }
+
   /* ---------- Calculations ---------- */
+
+  const pctChange = (from, to) => ((to - from) / from) * 100;
 
   function condition(code, isDay = true) {
     const match = CONDITIONS.find((c) => c.codes.includes(code));
@@ -214,6 +247,20 @@
   const formatClock = (date) =>
     date.toLocaleTimeString(options.locale, { hour: '2-digit', minute: '2-digit', timeZone: options.timeZone });
 
+  const formatNumber = (value, decimals) =>
+    value.toLocaleString(options.locale, { minimumFractionDigits: decimals, maximumFractionDigits: decimals });
+
+  const formatPct = (pct) => `${pct > 0 ? '+' : pct < 0 ? '−' : ''}${formatNumber(Math.abs(pct), 2)}%`;
+
+  // Rate dates are plain calendar days, like forecast dates.
+  const formatRateDate = (iso, withYear = false) =>
+    new Date(`${iso}T00:00:00Z`).toLocaleDateString(options.locale, {
+      day: 'numeric',
+      month: 'short',
+      year: withYear ? 'numeric' : undefined,
+      timeZone: 'UTC',
+    });
+
   /* ---------- Rendering ---------- */
 
   const $ = (id) => document.getElementById(id);
@@ -231,6 +278,13 @@
     range: $('range'),
     days: $('days'),
     weatherNote: $('weather-note'),
+    rate: $('rate'),
+    rateLine: $('rate-line'),
+    rateValue: $('rate-value'),
+    rateMeta: $('rate-meta'),
+    rateChange: $('rate-change'),
+    rateRef: $('rate-ref'),
+    rateNote: $('rate-note'),
   };
 
   function renderClock() {
@@ -317,6 +371,33 @@
     el.weatherNote.classList.toggle('is-loading', loading && !forecast);
   }
 
+  function renderRate() {
+    const { current, previous, loading, failed } = rate;
+    el.rate.setAttribute('aria-busy', String(loading));
+    el.rateLine.hidden = !current;
+
+    if (current) {
+      el.rateValue.textContent = `R$ ${formatNumber(current.value, CONFIG.rateDecimals)}`;
+      el.rateLine.title = `Daily reference rate of ${formatRateDate(current.date, true)} — not a real-time market rate`;
+
+      el.rateMeta.hidden = !previous;
+      if (previous) {
+        const pct = pctChange(previous.value, current.value);
+        el.rateChange.textContent = formatPct(pct);
+        el.rateChange.className = `rate-change ${pct > 0 ? 'up' : pct < 0 ? 'down' : ''}`.trim();
+        el.rateRef.textContent = `vs ${formatRateDate(previous.date)}`;
+      }
+    }
+
+    let note = '';
+    if (failed && current) note = `Couldn't update · rate of ${formatRateDate(current.date)}`;
+    else if (failed) note = 'Rate unavailable';
+    else if (loading && !current) note = 'Loading rate…';
+    el.rateNote.textContent = note;
+    el.rateNote.hidden = !note;
+    el.rateNote.classList.toggle('is-loading', loading && !current);
+  }
+
   /* ---------- State and updates ---------- */
 
   const weather = { place: null, forecast: null, loading: false, error: '', loadedAt: null, lastAttempt: 0 };
@@ -341,6 +422,25 @@
     renderWeather();
   }
 
+  const rate = { current: null, previous: null, loading: false, failed: false, lastAttempt: 0 };
+
+  async function refreshRate() {
+    if (rate.loading) return;
+    rate.loading = true;
+    rate.lastAttempt = Date.now();
+    renderRate();
+
+    try {
+      Object.assign(rate, await fetchRate());
+      rate.failed = false;
+    } catch {
+      rate.failed = true;
+    }
+
+    rate.loading = false;
+    renderRate();
+  }
+
   // Re-render on each second or minute boundary rather than on a drifting interval.
   function tick() {
     renderClock();
@@ -354,6 +454,7 @@
   document.documentElement.lang = options.locale;
   document.body.classList.toggle('has-seconds', options.showSeconds);
   document.body.classList.toggle('has-weather', options.showWeather);
+  document.body.classList.toggle('has-rate', options.showRate);
 
   if (!zoneOk) {
     el.clockNote.textContent = `Unknown time zone “${requestedZone}” — showing this device's time`;
@@ -369,10 +470,18 @@
     setInterval(() => !document.hidden && refreshWeather(), weatherInterval);
   }
 
+  const rateInterval = CONFIG.rateRefreshMinutes * 60000;
+  if (options.showRate) {
+    el.rate.hidden = false;
+    refreshRate();
+    setInterval(() => !document.hidden && refreshRate(), rateInterval);
+  }
+
   // Timers are throttled in background tabs, so catch up when the page is shown again.
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) return;
     renderClock();
     if (options.showWeather && Date.now() - weather.lastAttempt >= weatherInterval) refreshWeather();
+    if (options.showRate && Date.now() - rate.lastAttempt >= rateInterval) refreshRate();
   });
 })();
